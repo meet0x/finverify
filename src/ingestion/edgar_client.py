@@ -1,13 +1,33 @@
 import asyncio
 import json
 import logging
+import re
 import time
+from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 import redis.asyncio as redis
 
 logger = logging.getLogger(__name__)
+
+def parse_period(period: str) -> Optional[Tuple[str, Optional[str]]]:
+    """Split a filing period such as 2025, FY2025, 2025-Q4 or Q42025 into (year, quarter)."""
+    match = re.fullmatch(r"(\d{4})-?(Q[1-4]|FY)?", period) or re.fullmatch(r"(Q[1-4]|FY)(\d{4})", period)
+    if match is None:
+        return None
+    first, second = match.groups()
+    year, part = (first, second) if first.isdigit() else (second, first)
+    return year, None if part == "FY" else part
+
+
+def _covers_period(fact: Dict[str, Any], quarterly: bool) -> bool:
+    """True for point-in-time facts and for durations of one quarter or one fiscal year."""
+    if "start" not in fact:
+        return True
+    days = (date.fromisoformat(fact["end"]) - date.fromisoformat(fact["start"])).days
+    return 80 <= days <= 100 if quarterly else 340 <= days <= 380
+
 
 class RateLimiter:
     """Token bucket rate limiter enforcing a maximum number of requests per second."""
@@ -66,20 +86,36 @@ class EdgarClient:
         """Look up a specific XBRL value from company facts."""
         try:
             facts = await self.get_company_facts(cik)
-            concept_facts = facts.get("facts", {}).get(taxonomy, {}).get(tag, {}).get("units", {})
-            
-            # Find facts across all units
-            all_unit_facts = []
-            for unit_name, unit_facts in concept_facts.items():
-                all_unit_facts.extend(unit_facts)
-                
-            # Filter by form type and period
-            for fact in all_unit_facts:
-                if fact.get("form") == form_type:
-                    # Basic period matching logic (could be more sophisticated based on FY/FP)
-                    fact_frame = fact.get("frame", "")
-                    if period in fact_frame or (fact.get("fy") == period and not fact.get("fp")):
-                        return float(fact.get("val", 0.0))
+            gaap = facts.get("facts", {}).get(taxonomy, {})
+            parsed = parse_period(period)
+            if parsed is None:
+                return None
+            year, quarter = parsed
+            # A 10-K reports Q4 balances under fp=FY; Q4 flows need a three-month fact.
+            fiscal_period = "FY" if quarter in (None, "Q4") and form_type == "10-K" else quarter or "FY"
+
+            def in_filing(concept: str) -> List[Dict[str, Any]]:
+                units = gaap.get(concept, {}).get("units", {})
+                return [
+                    fact
+                    for unit in ("USD", "USD/shares", "shares")
+                    for fact in units.get(unit, [])
+                    if fact.get("form") == form_type
+                    and str(fact.get("fy")) == year
+                    and fact.get("fp") == fiscal_period
+                ]
+
+            # fy/fp describe the filing, so prior-period comparatives share them.
+            # The latest balance sheet date identifies the current period.
+            period_end = max((fact["end"] for fact in in_filing("Assets")), default=None)
+            if period_end is None:
+                return None
+            matches = [
+                fact for fact in in_filing(tag)
+                if fact["end"] == period_end and _covers_period(fact, quarterly=quarter is not None)
+            ]
+            if matches:
+                return float(max(matches, key=lambda fact: fact.get("filed", ""))["val"])
             return None
         except Exception as e:
             logger.error(f"Error extracting XBRL value: {e}")
@@ -88,9 +124,22 @@ class EdgarClient:
     def _map_input_to_xbrl_tags(self, input_name: str) -> List[Tuple[str, str]]:
         """Map common financial input names to XBRL taxonomy:tag pairs."""
         input_name = input_name.lower().strip()
+        # SymbolicReExecutor input names -> descriptive names
+        aliases = {
+            "rev": "revenue",
+            "cogs": "cost_of_goods_sold",
+            "opex": "operating_expenses",
+            "shares": "weighted_shares_basic",
+            "diluted_shares": "shares_outstanding_diluted",
+            "eps": "eps_diluted",
+            "total_equity": "stockholders_equity",
+        }
+        input_name = aliases.get(input_name, input_name)
         mapping = {
             "revenue": [("us-gaap", "Revenues"), ("us-gaap", "RevenueFromContractWithCustomerExcludingAssessedTax")],
-            "cost_of_goods_sold": [("us-gaap", "CostOfGoodsSold"), ("us-gaap", "CostOfGoodsSoldAndOperatingExpenses")],
+            "cost_of_goods_sold": [("us-gaap", "CostOfRevenue"), ("us-gaap", "CostOfGoodsAndServicesSold"), ("us-gaap", "CostOfGoodsSold")],
+            "operating_expenses": [("us-gaap", "OperatingExpenses")],
+            "weighted_shares_basic": [("us-gaap", "WeightedAverageNumberOfSharesOutstandingBasic")],
             "net_income": [("us-gaap", "NetIncomeLoss")],
             "total_assets": [("us-gaap", "Assets")],
             "total_liabilities": [("us-gaap", "Liabilities")],

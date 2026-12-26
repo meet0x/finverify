@@ -120,7 +120,7 @@ class VerifyReportWorkflow:
             
             cert = await workflow.execute_activity(
                 sign_certificate_activity,
-                args=[claim, verification_result, input.report_id],
+                args=[sourced_claim, verification_result, input.report_id],
                 start_to_close_timeout=timedelta(seconds=60),
                 retry_policy=retry_policy,
             )

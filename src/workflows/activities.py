@@ -139,11 +139,18 @@ async def symbolic_reexecute_activity(sourced_claim: dict) -> dict:
     # Build inputs dict from the claim's input list
     inputs_list = sourced_claim.get("inputs", [])
     inputs_dict: dict[str, Any] = {}
+    source_steps: list[dict[str, Any]] = []
     for inp in inputs_list:
         name = inp.get("name", "")
         value = inp.get("resolved_value") if inp.get("resolved_value") is not None else inp.get("value")
         if name and value is not None:
             inputs_dict[name] = value
+            source_steps.append({
+                "step_name": "input",
+                "formula": name,
+                "computed_value": value,
+                "source_reference": "SEC EDGAR" if inp.get("source_uri") else "Not in SEC EDGAR",
+            })
 
     # If inputs were extracted or resolved, run symbolic re-execution
     result = executor.execute(claim_id, operation, inputs_dict, expected_value)
@@ -159,13 +166,18 @@ async def symbolic_reexecute_activity(sourced_claim: dict) -> dict:
             "discrepancy_trace": result.discrepancy_trace if result.discrepancy_trace else [{"reason": "source_not_found"}],
         }
 
+    status = result.status.value.lower()
+    if status == "pass" and sourced_claim.get("source_not_found"):
+        # The arithmetic holds, but only against the claim's own figures.
+        status = "pass_with_warning"
+
     return {
         "claim_id": result.claim_id,
         "expected_value": result.expected_value,
         "computed_value": result.computed_value,
         "relative_error": result.relative_error,
-        "status": result.status.value.lower(),
-        "discrepancy_trace": result.discrepancy_trace,
+        "status": status,
+        "discrepancy_trace": source_steps + result.discrepancy_trace,
     }
 
 
