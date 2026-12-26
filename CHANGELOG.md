@@ -15,8 +15,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added
-- Nothing yet — open a pull request.
+### Fixed
+- SEC EDGAR lookup now recognises the input names the extractor emits and every
+  accepted period format, and picks the current period instead of prior-year or
+  year-to-date figures.
+- Claims whose inputs are not all found in EDGAR can no longer earn a clean
+  `pass`; they become `pass_with_warning`, and the trace shows each input's source.
+- Signed certificates now include the SEC source references.
 
 ---
 
